@@ -1,0 +1,102 @@
+{
+  "defaultAction": "SCMP_ACT_ERRNO",
+  "defaultErrnoRet": 1,
+  "architectures": [
+    "SCMP_ARCH_X86_64"
+  ],
+  "syscalls": [
+    {
+      "names": [
+        "read",
+        "write",
+        "close",
+        "fstat",
+        "newfstatat",
+        "stat",
+        "lstat",
+        "statx",
+        "lseek",
+        "mmap",
+        "mprotect",
+        "munmap",
+        "mremap",
+        "brk",
+        "arch_prctl",
+        "set_tid_address",
+        "set_robust_list",
+        "rseq",
+        "rt_sigaction",
+        "rt_sigprocmask",
+        "rt_sigreturn",
+        "sigaltstack",
+        "getpid",
+        "getppid",
+        "gettid",
+        "getuid",
+        "geteuid",
+        "getgid",
+        "getegid",
+        "getgroups",
+        "getcwd",
+        "chdir",
+        "fchdir",
+        "open",
+        "openat",
+        "access",
+        "faccessat",
+        "faccessat2",
+        "readlink",
+        "readlinkat",
+        "getdents64",
+        "fcntl",
+        "dup",
+        "dup2",
+        "dup3",
+        "pipe",
+        "pipe2",
+        "rename",
+        "renameat",
+        "renameat2",
+        "unlink",
+        "unlinkat",
+        "clock_gettime",
+        "clock_nanosleep",
+        "nanosleep",
+        "gettimeofday",
+        "times",
+        "getrandom",
+        "prlimit64",
+        "ioctl",
+        "execve",
+        "fork",
+        "vfork",
+        "wait4",
+        "waitid",
+        "exit",
+        "exit_group",
+        "futex",
+        "umask",
+        "uname",
+        "restart_syscall",
+        "getpgid",
+        "getpgrp",
+        "setpgid",
+        "sched_getaffinity"
+      ],
+      "action": "SCMP_ACT_ALLOW"
+    },
+    {
+      "names": [
+        "clone"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 0,
+          "value": 17,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    }
+  ]
+}
