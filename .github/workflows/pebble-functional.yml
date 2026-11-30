@@ -1,0 +1,56 @@
+name: Pebble functional trial
+on:
+  workflow_dispatch:
+    inputs:
+      approved_sha:
+        description: Approved public commit (40 hex)
+        type: string
+        required: true
+      window_start:
+        description: Approved UTC start (Unix seconds)
+        type: string
+        required: true
+      window_end:
+        description: Approved UTC end (Unix seconds)
+        type: string
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: pebble-functional-single
+  cancel-in-progress: false
+jobs:
+  trial:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      APPROVED_SHA: ${{ inputs.approved_sha }}
+      WINDOW_START: ${{ inputs.window_start }}
+      WINDOW_END: ${{ inputs.window_end }}
+    steps:
+      - name: Check manual admission
+        shell: bash
+        run: |
+          set -eu
+          [[ "$GITHUB_REPOSITORY" == jorgemunizoficial/lab-runner-validation ]]
+          [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/pebble-functional.yml@refs/heads/main" ]]
+          [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
+          [[ "$GITHUB_ACTOR_ID" == 66287826 && "$GITHUB_TRIGGERING_ACTOR" == "$GITHUB_ACTOR" ]]
+          [[ "$GITHUB_RUN_ATTEMPT" == 1 && "$GITHUB_RUN_ID" =~ ^[0-9]+$ ]]
+          [[ "$APPROVED_SHA" =~ ^[0-9a-f]{40}$ && "$GITHUB_SHA" == "$APPROVED_SHA" ]]
+          [[ "$WINDOW_START" =~ ^[1-9][0-9]{9}$ && "$WINDOW_END" =~ ^[1-9][0-9]{9}$ ]]
+          now=$(date -u +%s)
+          (( WINDOW_END > WINDOW_START && WINDOW_END-WINDOW_START <= 480 && WINDOW_START <= now && now < WINDOW_END ))
+          python3 -I -c 'import time;print("JOB_ANCHOR="+str(time.monotonic()))' >> "$GITHUB_ENV"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ inputs.approved_sha }}
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: public/pebble-tray
+      - name: Observe synthetic series
+        shell: bash
+        run: |
+          set -eu
+          [[ "$(git rev-parse HEAD)" == "$APPROVED_SHA" ]]
+          exec python3 -I -B public/pebble-tray/supervise.py 2>/dev/null
