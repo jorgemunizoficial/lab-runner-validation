@@ -11,7 +11,7 @@ clock = time.monotonic
 def require(ok):
     if not ok: raise ValueError()
 
-REPORT = dict(gate="admission", started=0, completed=0, consistent=0,
+REPORT = dict(gate="admission", subgate="none", fault="none", started=0, completed=0, consistent=0,
               trial_rc=None, cleanup_rc=None, truncated=False, isolation="NOT_QUALIFIED")
 
 def admit():
@@ -29,6 +29,17 @@ def write_private(path, obj):
     require(len(data) <= 16384)
     with path.open("xb") as f: f.write(data)
 
+class TrialFault(Exception):
+    def __init__(self, code):
+        self.code=code
+
+def classify(error):
+    if isinstance(error,TrialFault): return error.code
+    if isinstance(error,(TimeoutError,subprocess.TimeoutExpired)): return "timeout"
+    if isinstance(error,InterruptedError): return "interrupted"
+    if isinstance(error,(ValueError,KeyError,IndexError,TypeError)): return "check"
+    return "internal"
+
 class Budget:
     def __init__(self, deadline):
         self.end = deadline
@@ -37,7 +48,7 @@ class Budget:
 
     def call(self, args, seconds=8, *, worker=False, card=False):
         end = min(self.end, clock()+seconds)
-        require(clock()+0.3 < end)
+        if clock()+0.3 >= end: raise TimeoutError()
         p = subprocess.Popen(["docker", *args], stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         out = bytearray()
@@ -47,9 +58,9 @@ class Budget:
                 for f in (p.stdout,p.stderr): sel.register(f, selectors.EVENT_READ)
                 while sel.get_map():
                     left = end-clock()-0.2
-                    require(left > 0)
+                    if left<=0: raise TimeoutError()
                     ready = sel.select(left)
-                    require(ready)
+                    if not ready: raise TimeoutError()
                     for key,_ in ready:
                         data = os.read(key.fd, 4096)
                         if not data:
@@ -59,17 +70,17 @@ class Budget:
                         else: self.control -= len(data)
                         if min(self.worker,self.control)<0:
                             REPORT["truncated"]=True
-                            raise ValueError()
-                        require(key.fileobj is p.stdout)
+                            raise TrialFault("output_limit")
+                        if key.fileobj is not p.stdout: raise TrialFault("stderr")
                         out.extend(data)
                         if card and not seen_start and out.startswith(b'begun\n'):
                             REPORT['started']+=1; seen_start=True
                         if len(out) > (4096 if worker else 65536):
                             REPORT["truncated"]=True
-                            raise ValueError()
+                            raise TrialFault("output_limit")
             rc = p.wait(timeout=max(0,end-clock()-0.2))
             if worker: return rc,bytes(out)
-            require(rc==0)
+            if rc: raise TrialFault("command_rc")
             return out.decode("utf-8").strip()
         finally:
             if p.poll() is None:
@@ -102,32 +113,50 @@ def check_config(obj, iid):
 
 def effective(worker):
     # Inspect from the same worker context, without host /proc access or sudo.
-    probe = r'''
+    status = r'''
 set -efu
 uid=0 gid=0 caps=0 nnp=0 sec=0
-while read -r k v; do
+table=$(/bin/cat "/proc/$$/status") || exit 72
+[ "${#table}" -le 65536 ] || exit 73
+origifs=$IFS
+IFS='
+'
+for row in $table; do
+  IFS=$origifs; set -- $row; [ "$#" -gt 0 ] || continue
+  k=$1; shift; v=$*
   case "$k" in
-    Uid:|Gid:) set -- $v; [ "$#" = 4 ] && [ "$1:$2:$3:$4" = 65534:65534:65534:65534 ] || exit 70
+    Uid:|Gid:) [ "$#" = 4 ] && [ "$1:$2:$3:$4" = 65534:65534:65534:65534 ] || exit 70
       case "$k" in Uid:) uid=1;; Gid:) gid=1;; esac;;
-    CapEff:|CapPrm:|CapInh:|CapAmb:|CapBnd:) [ "$v" = 0000000000000000 ]; caps=$((caps+1));;
-    NoNewPrivs:) [ "$v" = 1 ]; nnp=1;;
-    Seccomp:) [ "$v" = 2 ]; sec=1;;
+    CapEff:|CapPrm:|CapInh:|CapAmb:|CapBnd:) [ "$v" = 0000000000000000 ] || exit 70; caps=$((caps+1));;
+    NoNewPrivs:) [ "$v" = 1 ] || exit 70; nnp=1;;
+    Seccomp:) [ "$v" = 2 ] || exit 70; sec=1;;
   esac
-done < /proc/self/status
-[ "$uid:$gid:$caps:$nnp:$sec" = 1:1:5:1:1 ]
+done
+[ "$uid:$gid:$caps:$nnp:$sec" = 1:1:5:1:1 ] || exit 70
+'''
+    mounts = r'''
+set -efu
 tray=0 root=0 proc=0 dev=0
-while IFS= read -r line; do
-  set -- $line; path=$5; flags=,$6,; origin=$4
-  while [ "$1" != "-" ]; do shift; done
+table=$(/bin/cat "/proc/$$/mountinfo") || exit 72
+[ "${#table}" -le 65536 ] || exit 73
+origifs=$IFS
+IFS='
+'
+for line in $table; do
+  IFS=$origifs
+  set -- $line; [ "$#" -ge 10 ] || exit 71
+  path=$5; flags=,$6,; origin=$4
+  while [ "$#" -ge 4 ] && [ "$1" != "-" ]; do shift; done
+  [ "$#" -eq 4 ] && [ "$1" = "-" ] || exit 71
   fs=$2; opts=,$4,
   case "$path" in
-    /tray) [ "$fs:$origin" = tmpfs:/ ]; for x in rw noexec nodev nosuid; do case "$flags" in *,"$x",*) :;; *) exit 71;; esac; done
+    /tray) [ "$fs:$origin" = tmpfs:/ ] || exit 71; for x in rw noexec nodev nosuid; do case "$flags" in *,"$x",*) :;; *) exit 71;; esac; done
       for x in size=16384k mode=700 uid=65534 gid=65534; do case "$opts" in *,"$x",*) :;; *) exit 71;; esac; done
       tray=$((tray+1));;
-    /proc) [ "$fs" = proc ]; proc=1;;
-    /dev) [ "$fs" = tmpfs ]; dev=1;;
-    /dev/pts) [ "$fs" = devpts ];;
-    /dev/mqueue) [ "$fs" = mqueue ];;
+    /proc) [ "$fs" = proc ] || exit 71; proc=1;;
+    /dev) [ "$fs" = tmpfs ] || exit 71; dev=1;;
+    /dev/pts) [ "$fs" = devpts ] || exit 71;;
+    /dev/mqueue) [ "$fs" = mqueue ] || exit 71;;
     /proc/kcore|/proc/keys|/proc/timer_list|/proc/latency_stats|/proc/interrupts)
       [ "$origin" = /null ] && [ "$fs" = tmpfs ] || exit 71;;
     /|/etc/hostname|/etc/hosts|/etc/resolv.conf|/sys|/sys/*|/proc/*)
@@ -135,11 +164,17 @@ while IFS= read -r line; do
       if [ "$path" = / ]; then root=1; fi;;
     *) exit 71;;
   esac
-done < /proc/self/mountinfo
-[ "$root:$tray:$proc:$dev" = 1:1:1:1 ]
+done
+[ "$root:$tray:$proc:$dev" = 1:1:1:1 ] || exit 71
 '''
-    rc,data=worker("/bin/sh","-ec",probe)
-    require(rc==0 and not data)
+    for name,probe,rejected in (("status",status,70),("mounts",mounts,71)):
+        REPORT["subgate"]=name
+        rc,data=worker("/bin/sh","-ec",probe)
+        if data: raise TrialFault("unexpected_output")
+        if rc==rejected: raise TrialFault("predicate")
+        if rc==72: raise TrialFault("proc_read")
+        if rc==73: raise TrialFault("input_limit")
+        if rc: raise TrialFault("exec_rc")
 
 def main():
     start=clock()
@@ -215,16 +250,27 @@ def main():
         admit()
         REPORT["gate"]="runtime"
         worker_end=min(b.end,clock()+60)
-        b.call(["start",cid]); live=inspect("container",cid)
-        check_config(live,iid); effective(worker)
-        require(live["State"]["Running"] and inspect("container",cid)["State"]==live["State"])
+        REPORT["subgate"]="start"
+        b.call(["start",cid])
+        REPORT["subgate"]="inspect"
+        live=inspect("container",cid)
+        REPORT["subgate"]="config"
+        check_config(live,iid)
+        effective(worker)
+        REPORT["subgate"]="inspect_state"
+        later=inspect("container",cid)
+        REPORT["subgate"]="state"
+        require(live["State"]["Running"] and later["State"]==live["State"])
+        REPORT["subgate"]="admission"
         admit()
+        REPORT["subgate"]="none"
         REPORT["gate"]="series"
         cards.exercise(apply,snapshot,receipt["rows"])
         require(len(receipt["rows"])==REPORT['started']==REPORT['completed']==18)
         REPORT["gate"]="finished"
         receipt["rc_trial"]=0
-    except BaseException:
+    except BaseException as exc:
+        REPORT["fault"]=classify(exc)
         receipt["rc_trial"]=1
     finally:
         b.end=finish
@@ -258,6 +304,8 @@ if __name__=="__main__":
         os.umask(0o077)
         signal.signal(signal.SIGTERM,interrupt)
         rc=main()
-    except BaseException: rc=78
+    except BaseException as exc:
+        if REPORT["fault"]=="none": REPORT["fault"]=classify(exc)
+        rc=78
     os.write(1,(json.dumps(REPORT,separators=(",",":"))+"\n").encode("ascii"))
     sys.exit(rc)
